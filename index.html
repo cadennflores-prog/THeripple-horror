@@ -88,9 +88,9 @@ html,body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-
   <kbd>WASD</kbd> move &nbsp; <kbd>Shift</kbd> run (loud) &nbsp; <kbd>C</kbd> creep (quiet) &nbsp; <kbd>Mouse</kbd> aim light<br>Touch: drag to move, small drag to creep, big drag to run.<br><br>Level 2: it has left the water. Never stop moving.<br>Level 3: drive. <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> steer &nbsp; <kbd>Space</kbd> look back &nbsp; <kbd>F</kbd> / click flashlight<br>Level 4: the city. Get the crowd to the bus. <kbd>F</kbd> / click flashes the monster.<br>Level 5: the bus. <kbd>A</kbd> <kbd>D</kbd> <kbd>S</kbd> look out the left, right and back windows; <kbd>F</kbd> / click flash. Not everything out there is the one you know.<br>Level 6: the military is here. Lead everyone to the bunker.<br>Level 7: grab a shovel. It is 3D, and it is deep.<br>Level 8: get some rest. Do not open the laboratory.<br>Level 9: drain it. Destroy it. Hurry.<br>Level 10: find the elevator. Go up.<br>Level 11: draw it off. Then end it.<br>Level 12: it is blind. It listens.<br>Level 13: the swamp remembers.</p><br><b>On a phone:</b> 3D levels: left thumb moves, right thumb looks, buttons act. Other levels: drag anywhere to move.
   <button id="go" style="display:none">ENTER</button>
   <div id="co"><button id="coBtn">CO-OP · UP TO 6 PLAYERS</button><div id="coP">
-    <div id="coF"><input id="coName" maxlength="12" placeholder="your name"><br><button id="coHost">CREATE ROOM</button> <input id="coCode" maxlength="6" placeholder="CODE"><button id="coJoin">JOIN</button></div>
+    <div id="coF"><input id="coName" maxlength="12" placeholder="your name"><br><button id="coHost">CREATE ROOM</button> <input id="coCode" maxlength="8" placeholder="CODE"><button id="coJoin">JOIN</button></div>
     <div id="coC"></div><div id="coL"></div><div id="coS"></div><div id="coM"></div>
-    <div id="rtcP"><div class="rtcT">NO CLAUDE ACCOUNT? PLAY WITH INVITE CODES</div>
+    <div id="rtcP"><div class="rtcT">NO CLAUDE ACCOUNT? PLAY WITH INVITE CODES (BACKUP)</div>
       <button id="rtcHostBtn">HOST WITH INVITES</button>
       <div id="rtcHost" style="display:none"><button id="rtcNew">ADD A PLAYER</button><br><textarea id="rtcOut" readonly placeholder="invite code appears here"></textarea><button id="rtcCopy">COPY</button><br><textarea id="rtcIn" placeholder="paste their reply code here"></textarea><button id="rtcOk">CONNECT</button></div>
       <details id="rtcJ"><summary>I HAVE AN INVITE CODE</summary><textarea id="rtcJIn" placeholder="paste the host's invite code"></textarea><button id="rtcJMake">MAKE MY REPLY CODE</button><br><textarea id="rtcJOut" readonly placeholder="your reply code appears here"></textarea><button id="rtcJCopy">COPY</button></details>
@@ -3630,23 +3630,35 @@ const RTC_CFG={iceServers:[{urls:'stun:stun.l.google.com:19302'}]};
 const rtcEnc=o=>btoa(unescape(encodeURIComponent(JSON.stringify(o))));
 const rtcDec=t=>JSON.parse(decodeURIComponent(escape(atob(String(t).replace(/\s+/g,'')))));
 function rtcIce(pc){return new Promise(res=>{if(pc.iceGatheringState==='complete')return res();const t=setTimeout(res,7000);pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete'){clearTimeout(t);res()}})})}
-let RTCH=null,RTCI=null;
+let RTCH=null,RTCI=null,RLY=null;
+function hubAttach(dc){
+  dc.onopen=()=>{RTCH.dcs.add(dc);coMsg('A player connected.');const o=$('rtcOut');if(o)o.value=''};
+  dc.onmessage=e=>{let d;try{d=JSON.parse(e.data)}catch(x){return}if(d.t==='p')dc.pid=d.peer;RTCH.bus.onmsg(d);for(const o of RTCH.dcs)if(o!==dc&&o.readyState==='open')try{o.send(e.data)}catch(x){}};
+  dc.onclose=()=>{if(!RTCH)return;RTCH.dcs.delete(dc);if(dc.pid){const m={t:'x',peer:dc.pid};RTCH.bus.onmsg(m);RTCH.bus.post(m)}};
+}
+function makeHub(){
+  const dcs=new Set(),bus={post:m=>{const t=JSON.stringify(m);for(const d of dcs)if(d.readyState==='open')try{d.send(t)}catch(e){}},onmsg:()=>{},close:()=>{for(const d of dcs)try{d.close()}catch(e){}RTCH=null}};
+  RTCH={bus,dcs};return roomFromBus(bus,newPeerId());
+}
+function makeClientBus(pc,onOpen){
+  const bus={post:m=>{if(bus.dc&&bus.dc.readyState==='open')try{bus.dc.send(JSON.stringify(m))}catch(e){}},onmsg:()=>{},close:()=>{try{pc.close()}catch(e){}},dc:null};
+  pc.ondatachannel=e=>{const dc=e.channel;bus.dc=dc;
+    dc.onopen=()=>onOpen(bus);
+    dc.onmessage=ev=>{let d;try{d=JSON.parse(ev.data)}catch(x){return}bus.onmsg(d)};
+    dc.onclose=()=>{if(NET.on){netLeave();coMsg('Disconnected from the host.')}}};
+  return bus;
+}
 async function rtcHostStart(){
   if(NET.on)return;
   if(typeof RTCPeerConnection==='undefined'){coMsg('Invite codes need the downloadable version of the game (this page blocks direct connections).');return}
-  const dcs=new Set(),bus={post:m=>{const t=JSON.stringify(m);for(const d of dcs)if(d.readyState==='open')try{d.send(t)}catch(e){}},onmsg:()=>{},close:()=>{for(const d of dcs)try{d.close()}catch(e){}RTCH=null}};
-  RTCH={bus,dcs};
-  const room=roomFromBus(bus,newPeerId());
+  const room=makeHub();
   await netStart(room,'INVITES',$('coName').value.trim(),true);
   $('rtcHost').style.display='block';
 }
 async function rtcNewInvite(){
   if(!RTCH)return;
   let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(e){coMsg('Direct connections are blocked here. Use the downloadable version.');return}
-  const dc=pc.createDataChannel('r');RTCI={pc};
-  dc.onopen=()=>{RTCH.dcs.add(dc);coMsg('A player connected.');$('rtcOut').value='';$('rtcIn').value=''};
-  dc.onmessage=e=>{let d;try{d=JSON.parse(e.data)}catch(x){return}if(d.t==='p')dc.pid=d.peer;RTCH.bus.onmsg(d);for(const o of RTCH.dcs)if(o!==dc&&o.readyState==='open')try{o.send(e.data)}catch(x){}};
-  dc.onclose=()=>{if(!RTCH)return;RTCH.dcs.delete(dc);if(dc.pid){const m={t:'x',peer:dc.pid};RTCH.bus.onmsg(m);RTCH.bus.post(m)}};
+  const dc=pc.createDataChannel('r');RTCI={pc};hubAttach(dc);
   await pc.setLocalDescription(await pc.createOffer());await rtcIce(pc);
   const c=pc.localDescription;if(!c||!/a=candidate/.test(c.sdp||'')){coMsg('Could not gather a connection route. Check your network and try again.');return}
   $('rtcOut').value=rtcEnc({type:c.type,sdp:c.sdp});coMsg('Send the invite code to ONE player, then paste their reply code below.');
@@ -3658,14 +3670,58 @@ async function rtcJoinMake(){
   if(NET.on)return;
   if(typeof RTCPeerConnection==='undefined'){coMsg('Invite codes need the downloadable version of the game.');return}
   let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(e){coMsg('Direct connections are blocked here.');return}
-  const bus={post:m=>{if(bus.dc&&bus.dc.readyState==='open')try{bus.dc.send(JSON.stringify(m))}catch(e){}},onmsg:()=>{},close:()=>{try{pc.close()}catch(e){}},dc:null};
-  pc.ondatachannel=e=>{const dc=e.channel;bus.dc=dc;
-    dc.onopen=async()=>{const room=roomFromBus(bus,newPeerId());await netStart(room,'INVITES',$('coName').value.trim(),false)};
-    dc.onmessage=ev=>{let d;try{d=JSON.parse(ev.data)}catch(x){return}bus.onmsg(d)};
-    dc.onclose=()=>{if(NET.on){netLeave();coMsg('Disconnected from the host.')}}};
+  makeClientBus(pc,async bus=>{const room=roomFromBus(bus,newPeerId());await netStart(room,'INVITES',$('coName').value.trim(),false)});
   try{await pc.setRemoteDescription(rtcDec($('rtcJIn').value));await pc.setLocalDescription(await pc.createAnswer());await rtcIce(pc)}catch(e){coMsg('That invite code did not work.');return}
   const c=pc.localDescription;if(!c||!/a=candidate/.test(c.sdp||'')){coMsg('Could not gather a connection route.');return}
   $('rtcJOut').value=rtcEnc({type:c.type,sdp:c.sdp});coMsg('Send your reply code to the host, then wait to connect.');
+}
+/* ---- automatic room codes: WebRTC with signalling over a public relay (ntfy.sh) ---- */
+function relayBase(){const q=/[?&]relay=([^&#]+)/.exec(location.search);return q?decodeURIComponent(q[1]):'https://ntfy.sh'}
+function relayStop(){if(!RLY)return;try{RLY.es&&RLY.es.close()}catch(e){}clearInterval(RLY.iv);clearTimeout(RLY.to);for(const k in RLY.pend)try{RLY.pend[k].pc.close()}catch(e){}RLY=null}
+async function relayStart(code,name,create){
+  if(typeof RTCPeerConnection==='undefined'||typeof EventSource==='undefined')return false;
+  const base=relayBase(),T='ripple-v1-'+code.toLowerCase().replace(/[^a-z0-9]/g,''),me=newPeerId();
+  const pub=o=>fetch(base+'/'+T,{method:'POST',body:JSON.stringify(o)}).catch(()=>{});
+  RLY={es:null,iv:0,to:0,pend:{}};const R=RLY;
+  let opened=false;
+  const es=new EventSource(base+'/'+T+'/sse');R.es=es;
+  es.onopen=()=>{opened=true};
+  setTimeout(()=>{if(RLY===R&&!opened){coMsg('Could not reach the connection service (ntfy.sh). Check your internet, or use the invite codes below.');relayStop()}},7000);
+  const hubMode=!!create;
+  if(hubMode){
+    const room=makeHub();await netStart(room,code.toUpperCase(),name,true);
+    es.onmessage=async ev=>{
+      let m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(x){return}
+      if(!m||m.t!=='hello'||m.from===me||!NET.on||!RTCH)return;
+      const old=R.pend[m.from];if(old&&Date.now()-old.t<14000)return;
+      if(RTCH.dcs.size>=5)return;
+      let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(x){return}
+      R.pend[m.from]={pc,t:Date.now()};
+      const dc=pc.createDataChannel('r');hubAttach(dc);
+      await pc.setLocalDescription(await pc.createOffer());await rtcIce(pc);
+      const c=pc.localDescription;if(!c)return;
+      pub({t:'offer',from:me,to:m.from,sdp:c.sdp});
+    };
+    const prev=es.onmessage;
+    const prevOnmsg=prev;es.onmessage=ev=>{let m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(x){return}if(m&&m.t==='answer'&&m.to===me&&R.pend[m.from]){R.pend[m.from].pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{});return}prevOnmsg(ev)};
+    return true;
+  }
+  /* joiner */
+  coMsg('Looking for room '+code.toUpperCase()+'...');
+  let joined=false;
+  es.onmessage=async ev=>{
+    let m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(x){return}
+    if(!m||m.t!=='offer'||m.to!==me||joined||R.pc)return;
+    let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(x){return}
+    R.pc=pc;R.pcT=Date.now();R.pend.j={pc,t:Date.now()};
+    makeClientBus(pc,async bus=>{joined=true;clearInterval(R.iv);clearTimeout(R.to);try{es.close()}catch(x){}const room=roomFromBus(bus,newPeerId());await netStart(room,code.toUpperCase(),name,false)});
+    await pc.setRemoteDescription({type:'offer',sdp:m.sdp});await pc.setLocalDescription(await pc.createAnswer());await rtcIce(pc);
+    pub({t:'answer',from:me,to:m.from,sdp:pc.localDescription.sdp});
+  };
+  const hello=()=>{if(opened||true)pub({t:'hello',from:me})};
+  setTimeout(hello,600);R.iv=setInterval(()=>{if(joined)return;if(R.pc&&Date.now()-R.pcT>20000){try{R.pc.close()}catch(x){}R.pc=null}if(!R.pc)hello()},5000);
+  R.to=setTimeout(()=>{if(!joined){coMsg('Could not find room '+code.toUpperCase()+'. Check the code, and that the host has created the room.');relayStop()}},40000);
+  return true;
 }
 async function getRoomApi(){
   if((location.search+location.hash).indexOf('mocknet')>=0)return mockRoomApi();
@@ -3676,7 +3732,7 @@ async function netJoin(code,name,create){
   if(NET.on)return;
   coMsg('Connecting...');
   const R=await getRoomApi();
-  if(!R){coMsg('Claude rooms need the artifact opened while signed in as its owner or an invited member. Friends without an account can use invite codes in the downloadable version.');return}
+  if(!R){if(await relayStart(code,name,create))return;coMsg('Rooms are not available in this view. Rooms inside Claude need you signed in as an invited member. Friends without an account can use the downloadable version.');return}
   let room;try{room=await R.join('ripple-'+code.toLowerCase())}catch(e){coMsg('Could not join the room ('+(e&&e.code||'error')+').');return}
   await netStart(room,code.toUpperCase(),name,create);
 }
@@ -3692,6 +3748,7 @@ async function netStart(room,code,name,create){
   setTimeout(coRender,4200);
 }
 function netLeave(){
+  relayStop();
   if(!NET.on)return;try{NET.room.leave()}catch(e){}
   NET.on=false;NET.room=null;NET.list=[];NET.isHost=false;NET.seed=0;RTCH=null;$('rtcHost').style.display='none';$('coS').textContent='';$('coF').style.display='';$('coLeave').style.display='none';$('coC').textContent='';$('coL').innerHTML='';coMsg('Left the room.');
 }
@@ -3795,7 +3852,7 @@ function drawRoster(){
   ctx.restore();
 }
 $('coBtn').addEventListener('click',()=>{$('coP').style.display=$('coP').style.display==='block'?'none':'block'});
-$('coHost').addEventListener('click',()=>{const c=Array.from({length:4},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[(Math.random()*24)|0]).join('');netJoin(c,$('coName').value.trim(),true)});
+$('coHost').addEventListener('click',()=>{const c=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[(Math.random()*24)|0]).join('');netJoin(c,$('coName').value.trim(),true)});
 $('coJoin').addEventListener('click',()=>{const c=$('coCode').value.trim().replace(/[^A-Za-z0-9]/g,'');if(c.length<3){coMsg('Enter the room code.');return}netJoin(c,$('coName').value.trim(),false)});
 $('coLeave').addEventListener('click',netLeave);
 $('rtcHostBtn').addEventListener('click',rtcHostStart);$('rtcNew').addEventListener('click',rtcNewInvite);$('rtcOk').addEventListener('click',rtcAccept);$('rtcJMake').addEventListener('click',rtcJoinMake);
