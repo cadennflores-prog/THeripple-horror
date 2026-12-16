@@ -3626,10 +3626,10 @@ function mockRoomApi(){
   }};
 }
 /* ---- invite-code (WebRTC) transport: no account needed, host is the hub ---- */
-const RTC_CFG={iceServers:[{urls:'stun:stun.l.google.com:19302'}]};
+const RTC_CFG={iceServers:[{urls:['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302']},{urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp','turns:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}],iceCandidatePoolSize:2};
 const rtcEnc=o=>btoa(unescape(encodeURIComponent(JSON.stringify(o))));
 const rtcDec=t=>JSON.parse(decodeURIComponent(escape(atob(String(t).replace(/\s+/g,'')))));
-function rtcIce(pc){return new Promise(res=>{if(pc.iceGatheringState==='complete')return res();const t=setTimeout(res,7000);pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete'){clearTimeout(t);res()}})})}
+function rtcIce(pc){return new Promise(res=>{if(pc.iceGatheringState==='complete')return res();const t=setTimeout(res,5000);pc.addEventListener('icegatheringstatechange',()=>{if(pc.iceGatheringState==='complete'){clearTimeout(t);res()}})})}
 let RTCH=null,RTCI=null,RLY=null;
 function hubAttach(dc){
   dc.onopen=()=>{RTCH.dcs.add(dc);coMsg('A player connected.');const o=$('rtcOut');if(o)o.value=''};
@@ -3678,6 +3678,19 @@ async function rtcJoinMake(){
 /* ---- automatic room codes: WebRTC with signalling over a public relay (ntfy.sh) ---- */
 function relayBase(){const q=/[?&]relay=([^&#]+)/.exec(location.search);return q?decodeURIComponent(q[1]):'https://ntfy.sh'}
 function relayStop(){if(!RLY)return;try{RLY.es&&RLY.es.close()}catch(e){}clearInterval(RLY.iv);clearTimeout(RLY.to);for(const k in RLY.pend)try{RLY.pend[k].pc.close()}catch(e){}RLY=null}
+function iceWatch(pc,tag){
+  pc.oniceconnectionstatechange=()=>{
+    const st=pc.iceConnectionState;
+    if(st==='failed'){coMsg('Could not connect directly to '+tag+'. A strict network or VPN may be blocking it. Try another network, or use the invite codes below.');}
+    else if(st==='checking')coMsg('Connecting to '+tag+'...');
+  };
+}
+function iceSender(pc,send){
+  let q=[];const flush=()=>{let cur=[];for(const c of q){cur.push(c);if(JSON.stringify(cur).length>2600){const last=cur.pop();send(cur);cur=[last]}}if(cur.length)send(cur);q=[]};
+  let tm=0;pc.onicecandidate=e=>{if(!e.candidate){flush();return}q.push(e.candidate.toJSON?e.candidate.toJSON():e.candidate);if(!tm)tm=setTimeout(()=>{tm=0;flush()},350)};
+  return {all:()=>q};
+}
+async function addCands(pc,list){for(const c of list)try{await pc.addIceCandidate(c)}catch(e){}}
 async function relayStart(code,name,create){
   if(typeof RTCPeerConnection==='undefined'||typeof EventSource==='undefined')return false;
   const base=relayBase(),T='ripple-v1-'+code.toLowerCase().replace(/[^a-z0-9]/g,''),me=newPeerId();
@@ -3686,41 +3699,64 @@ async function relayStart(code,name,create){
   let opened=false;
   const es=new EventSource(base+'/'+T+'/sse');R.es=es;
   es.onopen=()=>{opened=true};
-  setTimeout(()=>{if(RLY===R&&!opened){coMsg('Could not reach the connection service (ntfy.sh). Check your internet, or use the invite codes below.');relayStop()}},7000);
-  const hubMode=!!create;
-  if(hubMode){
+  setTimeout(()=>{if(RLY===R&&!opened){coMsg('Could not reach the connection service (ntfy.sh). Check your internet, or use the invite codes below.');relayStop()}},8000);
+  const parse=ev=>{try{return JSON.parse(JSON.parse(ev.data).message)}catch(x){return null}};
+  if(create){
     const room=makeHub();await netStart(room,code.toUpperCase(),name,true);
     es.onmessage=async ev=>{
-      let m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(x){return}
-      if(!m||m.t!=='hello'||m.from===me||!NET.on||!RTCH)return;
-      const old=R.pend[m.from];if(old&&Date.now()-old.t<14000)return;
-      if(RTCH.dcs.size>=5)return;
-      let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(x){return}
-      R.pend[m.from]={pc,t:Date.now()};
-      const dc=pc.createDataChannel('r');hubAttach(dc);
-      await pc.setLocalDescription(await pc.createOffer());await rtcIce(pc);
-      const c=pc.localDescription;if(!c)return;
-      pub({t:'offer',from:me,to:m.from,sdp:c.sdp});
+      const m=parse(ev);if(!m||!NET.on||!RTCH)return;
+      if(m.t==='hello'&&m.from!==me){
+        const old=R.pend[m.from];
+        if(old&&Date.now()-old.t<20000){ /* same joiner asking again: resend what we have */
+          if(old.offer)pub({t:'offer',from:me,to:m.from,sdp:old.offer});
+          for(const c of old.sent)pub({t:'ice',from:me,to:m.from,cs:c});
+          return;
+        }
+        if(old)try{old.pc.close()}catch(x){}
+        if(RTCH.dcs.size>=5)return;
+        let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(x){return}
+        const ent=R.pend[m.from]={pc,t:Date.now(),offer:null,sent:[],early:[],rem:false};
+        iceWatch(pc,'a player');
+        iceSender(pc,cs=>{ent.sent.push(cs);pub({t:'ice',from:me,to:m.from,cs})});
+        const dc=pc.createDataChannel('r');hubAttach(dc);
+        await pc.setLocalDescription(await pc.createOffer());
+        ent.offer=pc.localDescription.sdp;pub({t:'offer',from:me,to:m.from,sdp:ent.offer});
+      }else if(m.t==='answer'&&m.to===me){
+        const e=R.pend[m.from];if(!e||e.rem)return;e.rem=true;
+        try{await e.pc.setRemoteDescription({type:'answer',sdp:m.sdp})}catch(x){return}
+        await addCands(e.pc,e.early);e.early=[];
+      }else if(m.t==='ice'&&m.to===me){
+        const e=R.pend[m.from];if(!e)return;
+        if(e.rem)await addCands(e.pc,m.cs||[]);else e.early.push(...(m.cs||[]));
+      }
     };
-    const prev=es.onmessage;
-    const prevOnmsg=prev;es.onmessage=ev=>{let m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(x){return}if(m&&m.t==='answer'&&m.to===me&&R.pend[m.from]){R.pend[m.from].pc.setRemoteDescription({type:'answer',sdp:m.sdp}).catch(()=>{});return}prevOnmsg(ev)};
     return true;
   }
   /* joiner */
   coMsg('Looking for room '+code.toUpperCase()+'...');
-  let joined=false;
+  let joined=false;R.cur=null;
   es.onmessage=async ev=>{
-    let m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(x){return}
-    if(!m||m.t!=='offer'||m.to!==me||joined||R.pc)return;
-    let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(x){return}
-    R.pc=pc;R.pcT=Date.now();R.pend.j={pc,t:Date.now()};
-    makeClientBus(pc,async bus=>{joined=true;clearInterval(R.iv);clearTimeout(R.to);try{es.close()}catch(x){}const room=roomFromBus(bus,newPeerId());await netStart(room,code.toUpperCase(),name,false)});
-    await pc.setRemoteDescription({type:'offer',sdp:m.sdp});await pc.setLocalDescription(await pc.createAnswer());await rtcIce(pc);
-    pub({t:'answer',from:me,to:m.from,sdp:pc.localDescription.sdp});
+    const m=parse(ev);if(!m||joined||m.to!==me)return;
+    if(m.t==='offer'){
+      if(R.cur&&R.cur.host===m.from)return;
+      if(R.cur)try{R.cur.pc.close()}catch(x){}
+      let pc;try{pc=new RTCPeerConnection(RTC_CFG)}catch(x){return}
+      const cur=R.cur={pc,host:m.from,t:Date.now(),rem:false,early:[]};R.pend.j=cur;
+      iceWatch(pc,'the host');
+      iceSender(pc,cs=>pub({t:'ice',from:me,to:m.from,cs}));
+      makeClientBus(pc,async bus=>{if(joined)return;joined=true;clearInterval(R.iv);clearTimeout(R.to);try{es.close()}catch(x){}const room=roomFromBus(bus,newPeerId());await netStart(room,code.toUpperCase(),name,false)});
+      coMsg('Found the room. Connecting...');
+      try{await pc.setRemoteDescription({type:'offer',sdp:m.sdp});cur.rem=true;await pc.setLocalDescription(await pc.createAnswer())}catch(x){return}
+      pub({t:'answer',from:me,to:m.from,sdp:pc.localDescription.sdp});
+      await addCands(pc,cur.early);cur.early=[];
+    }else if(m.t==='ice'&&R.cur&&R.cur.host===m.from){
+      if(R.cur.rem)await addCands(R.cur.pc,m.cs||[]);else R.cur.early.push(...(m.cs||[]));
+    }
   };
-  const hello=()=>{if(opened||true)pub({t:'hello',from:me})};
-  setTimeout(hello,600);R.iv=setInterval(()=>{if(joined)return;if(R.pc&&Date.now()-R.pcT>20000){try{R.pc.close()}catch(x){}R.pc=null}if(!R.pc)hello()},5000);
-  R.to=setTimeout(()=>{if(!joined){coMsg('Could not find room '+code.toUpperCase()+'. Check the code, and that the host has created the room.');relayStop()}},40000);
+  const hello=()=>pub({t:'hello',from:me});
+  setTimeout(hello,500);
+  R.iv=setInterval(()=>{if(joined)return;if(R.cur&&Date.now()-R.cur.t>25000){try{R.cur.pc.close()}catch(x){}R.cur=null;coMsg('Retrying...')}if(!R.cur)hello()},4000);
+  R.to=setTimeout(()=>{if(!joined){coMsg('Could not find room '+code.toUpperCase()+'. Check the code, and that the host has created the room.');relayStop()}},60000);
   return true;
 }
 async function getRoomApi(){
@@ -3758,7 +3794,7 @@ function netPeers(ch){
   for(const p of ch.peers){
     if(p.kind!=='viewer'||!p.presence||!p.presence.rip)continue;
     if(p.isMe&&p.sameTab)NET.myPeer=p.peer;
-    all.push({peer:p.peer,me:p.isMe&&p.sameTab,n:String(p.presence.n||'Player').slice(0,12),t0:+p.presence.t0||0,cr:p.presence.cr|0,lv:p.presence.lv|0,x:+p.presence.x||0,y:+p.presence.y||0,a:+p.presence.a||0,fl:p.presence.fl|0,dn:p.presence.dn|0,sn:+p.presence.sn||0,mon:p.presence.mon||null});
+    all.push({peer:p.peer,me:p.isMe&&p.sameTab,n:String(p.presence.n||'Player').slice(0,12),t0:+p.presence.t0||0,cr:p.presence.cr|0,sd:p.presence.sd|0,lv:p.presence.lv|0,x:+p.presence.x||0,y:+p.presence.y||0,a:+p.presence.a||0,fl:p.presence.fl|0,dn:p.presence.dn|0,sn:+p.presence.sn||0,mon:p.presence.mon||null});
   }
   all.sort((a,b)=>b.cr-a.cr||a.t0-b.t0||(a.peer<b.peer?-1:1));
   all.forEach((o,i)=>o.slot=i);
@@ -3815,12 +3851,19 @@ function netCur(){
 function netTick(dt){
   NET.tAcc+=dt;
   for(const o of NET.list){if(o.me)continue;let s=NET.sm[o.peer];if(!s){s=NET.sm[o.peer]={x:o.x,y:o.y,a:o.a}}const k=Math.min(1,dt*12);s.x+=(o.x-s.x)*k;s.y+=(o.y-s.y)*k;let da=o.a-s.a;da=Math.atan2(Math.sin(da),Math.cos(da));s.a+=da*k;o.sx=s.x;o.sy=s.y;o.sa=s.a}
+  netLateJoin();
   if(NET.tAcc<.07)return;NET.tAcc=0;
   const c=netCur(),playing=state==='play';
   const pr={lv:playing?((lvl===3||lvl===5)?-lvl:lvl):0,x:+c.x.toFixed(2),y:+c.y.toFixed(2),a:+c.a.toFixed(2),fl:(lvl<7&&(S4.flashT>0||flashT>0))?1:0,dn:(lvl>=12&&P12.down>0)?1:0,sn:(lvl>=12&&playing)?+P12.snd.toFixed(1):0};
+  if(NET.isHost)pr.sd=NET.seed|0;
   if(NET.isHost&&lvl>=12&&playing&&P12.m){const m=P12.m;pr.mon={x:+m.x.toFixed(2),y:+m.y.toFixed(2),a:+m.ang.toFixed(2),hp:+m.hp.toFixed(1),mx:m.max,st:m.st,su:+Math.max(0,m.stun).toFixed(2),wd:+Math.max(0,m.wind).toFixed(2),rc:+Math.max(0,m.rec).toFixed(2),en:m.enr?1:0,dy:+Math.max(0,m.dying).toFixed(2),tg:m.tgt||''}}
   else pr.mon=null;
   try{NET.room.presence(pr)}catch(e){}
+}
+function netLateJoin(){
+  if(!NET.on||NET.isHost||state!=='title'||NET.lateT)return;
+  const h=NET.list.find(o=>o.peer===NET.host);if(!h||!h.lv)return;
+  NET.lateT=setTimeout(()=>{NET.lateT=0;const h2=NET.list.find(o=>o.peer===NET.host);if(NET.on&&!NET.isHost&&state==='title'&&h2&&h2.lv){NET.seed=h2.sd|0;nextLvl=Math.abs(h2.lv);startGame()}},1500);
 }
 function netOthers(){return NET.list.filter(o=>!o.me&&o.lv===lvl&&o.sx!==undefined)}
 function netSpawn(){
@@ -3852,7 +3895,7 @@ function drawRoster(){
   ctx.restore();
 }
 $('coBtn').addEventListener('click',()=>{$('coP').style.display=$('coP').style.display==='block'?'none':'block'});
-$('coHost').addEventListener('click',()=>{const c=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[(Math.random()*24)|0]).join('');netJoin(c,$('coName').value.trim(),true)});
+$('coHost').addEventListener('click',()=>{let c=$('coCode').value.trim().replace(/[^A-Za-z0-9]/g,'');if(c.length<3)c=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[(Math.random()*24)|0]).join('');netJoin(c,$('coName').value.trim(),true)});
 $('coJoin').addEventListener('click',()=>{const c=$('coCode').value.trim().replace(/[^A-Za-z0-9]/g,'');if(c.length<3){coMsg('Enter the room code.');return}netJoin(c,$('coName').value.trim(),false)});
 $('coLeave').addEventListener('click',netLeave);
 $('rtcHostBtn').addEventListener('click',rtcHostStart);$('rtcNew').addEventListener('click',rtcNewInvite);$('rtcOk').addEventListener('click',rtcAccept);$('rtcJMake').addEventListener('click',rtcJoinMake);
